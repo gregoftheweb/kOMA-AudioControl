@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# -eq 0 || ( $# -eq 1 && $1 == --no-place ) ]] || { echo 'Usage: bin/install [--no-place]' >&2; exit 2; }
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+command -v pactl >/dev/null || { echo 'Install libpulse (pactl) first.' >&2; exit 1; }
+if [[ -d "$data/plasma/plasmoids/com.columbiafoundry.komaaudiocontrol" ]]; then
+  kpackagetool6 --type Plasma/Applet --upgrade "$repo"
+else
+  kpackagetool6 --type Plasma/Applet --install "$repo"
+fi
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$data/plasma/plasmoids/com.columbiafoundry.komaaudiocontrol/contents/code/komaaudiocontrol" "$HOME/.local/bin/komaaudiocontrol"
+[[ ${1:-} == --no-place ]] || python3 "$repo/bin/place-widget"

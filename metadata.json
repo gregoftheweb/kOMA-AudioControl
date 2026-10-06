@@ -1,0 +1,20 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Id": "com.columbiafoundry.komaaudiocontrol",
+    "Name": "kOMA Audio Control",
+    "Description": "Omarchy-inspired output and microphone volume, mute, and device selection",
+    "Icon": "audio-volume-high",
+    "Authors": [
+      {
+        "Name": "Columbia Foundry",
+        "Website": "https://columbiafoundry.com"
+      }
+    ],
+    "License": "MIT",
+    "Version": "0.1.0",
+    "Category": "Multimedia",
+    "Website": "https://github.com/gregoftheweb/kOMA-AudioControl"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

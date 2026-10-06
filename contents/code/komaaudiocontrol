@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""kOMA Audio Control: PipeWire/PulseAudio volume and device controls."""
+import argparse
+import json
+import subprocess
+import sys
+
+
+def pactl(*args, json_output=False):
+    command = ["pactl"] + (["--format=json"] if json_output else []) + list(args)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=8)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "The audio server is unavailable.")
+    return json.loads(result.stdout) if json_output else result.stdout.strip()
+
+
+def is_monitor(device):
+    return (device.get("name", "").endswith(".monitor")
+            or device.get("properties", {}).get("device.class") == "monitor"
+            or device.get("monitor_of_sink") not in (None, "", 4294967295, "4294967295"))
+
+
+def normalize(device, default_name):
+    channels = list(device.get("volume", {}).values())
+    volume = round(sum(channel.get("value", 0) for channel in channels) / max(1, len(channels)) / 65536 * 100)
+    props = device.get("properties", {})
+    return {
+        "index": device["index"], "name": device["name"],
+        "description": device.get("description") or props.get("node.nick") or device["name"],
+        "volume": volume, "muted": bool(device.get("mute", False)),
+        "default": device["name"] == default_name,
+        "icon": props.get("device.icon_name", "audio-card"),
+    }
+
+
+def status():
+    info = pactl("info", json_output=True)
+    outputs = [normalize(d, info.get("default_sink_name")) for d in pactl("list", "sinks", json_output=True)]
+    inputs = [normalize(d, info.get("default_source_name")) for d in pactl("list", "sources", json_output=True) if not is_monitor(d)]
+    return {"outputs": outputs, "inputs": inputs,
+            "output": next((d for d in outputs if d["default"]), None),
+            "input": next((d for d in inputs if d["default"]), None)}
+
+
+def act(action, kind, name, value=None):
+    state = status()
+    devices = state["outputs" if kind == "output" else "inputs"]
+    device = next((d for d in devices if d["name"] == name), None)
+    if device is None:
+        raise RuntimeError("That device was disconnected. Refresh and choose another device.")
+    endpoint = "sink" if kind == "output" else "source"
+    warnings = []
+    if action == "volume":
+        if not 0 <= value <= 100:
+            raise ValueError("Volume must be between 0 and 100 percent.")
+        pactl("set-" + endpoint + "-volume", str(device["index"]), str(value) + "%")
+    elif action == "mute":
+        pactl("set-" + endpoint + "-mute", str(device["index"]), value)
+    elif action == "select":
+        previous = state[kind]
+        pactl("set-default-" + endpoint, device["name"])
+        # Follow the old default for running apps; leave explicitly routed apps alone.
+        if previous and previous["index"] != device["index"]:
+            stream_type = "sink-input" if kind == "output" else "source-output"
+            try:
+                streams = pactl("list", stream_type + "s", json_output=True)
+                for stream in streams:
+                    if str(stream.get(endpoint)) != str(previous["index"]):
+                        continue
+                    try:
+                        pactl("move-" + stream_type, str(stream["index"]), str(device["index"]))
+                    except RuntimeError:
+                        warnings.append("An application could not be moved; restart its playback or recording.")
+            except RuntimeError:
+                warnings.append("Default changed, but running applications could not be checked.")
+    else:
+        raise ValueError("Unknown audio action.")
+    result = status()
+    result["warning"] = " ".join(dict.fromkeys(warnings))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status")
+    for action in ("select", "volume", "mute"):
+        p = sub.add_parser(action)
+        p.add_argument("kind", choices=("output", "input"))
+        p.add_argument("device")
+        if action == "volume":
+            p.add_argument("value", type=int)
+        elif action == "mute":
+            p.add_argument("value", choices=("0", "1", "toggle"), default="toggle", nargs="?")
+    args = parser.parse_args()
+    try:
+        result = status() if args.action == "status" else act(args.action, args.kind, args.device, getattr(args, "value", None))
+        print(json.dumps(result))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
