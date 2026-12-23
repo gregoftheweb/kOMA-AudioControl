@@ -82,6 +82,21 @@ ColumnLayout {
                 Accessible.name: text + (modelData.default ? ", selected" : "")
                 onClicked: root.action("select", root.kind, modelData.name, undefined)
                 PC3.ToolTip { text: deviceButton.text }
+	    }
+
+	    PC3.Switch {
+                visible: root.kind === "input"
+                enabled: !root.busy
+                checked: modelData.monitorMode === "stereo"
+                text: "Mono / Stereo"
+                Accessible.name: (checked ? "Switch to mono" : "Switch to stereo") + " monitor for " + modelData.description
+                onToggled: root.action(
+                    "monitor_mode",
+                    "input",
+                    modelData.name,
+                    checked ? "stereo" : "mono"
+                )
+                PC3.ToolTip { text: parent.checked ? "Monitor: Stereo" : "Monitor: Mono" }
             }
 
             PC3.ToolButton {

@@ -5,6 +5,14 @@ import json
 import subprocess
 import sys
 
+#import logging
+
+#logging.basicConfig(
+#    filename="/tmp/audio.log",
+#    level=logging.DEBUG,
+#    format="%(asctime)s [%(levelname)s] %(message)s",
+#    datefmt="%Y-%m-%d %H:%M:%S",
+#)
 
 def pactl(*args, json_output=False):
     command = ["pactl"] + (["--format=json"] if json_output else []) + list(args)
@@ -30,8 +38,9 @@ def parse_loopback_modules():
         media_name = props.get("media.name", "")
         target_object = props.get("target.object", "")
     
-        if media_name.startswith("koma.") and media_name.endswith(".monitor"):
-            loopbacks.setdefault(target_object, []).append(props)
+        if media_name.startswith("koma.") and ".monitor" in media_name:
+            mode = "mono" if media_name.endswith(".mono") else "stereo"
+            loopbacks.setdefault(target_object, []).append((props, mode))
 
     return loopbacks
 
@@ -49,7 +58,9 @@ def normalize(device, default_name, loopbacks={}):
         "icon": props.get("device.icon_name", "audio-card"),
     }
     if loopbacks:
-        item["monitoring"] = bool(loopbacks.get(name))
+        entries = loopbacks.get(name, [])
+        item["monitoring"] = bool(entries)
+        item["monitorMode"] = entries[0][1] if entries else "stereo"
     return item
 
 
@@ -97,7 +108,8 @@ def act(action, kind, name, value=None):
             default_output = state["output"]
             if not default_output:
                 raise RuntimeError("No default output device is available.")
-            monitor_name = f"koma.{device['name']}.monitor"
+            mode = "stereo"
+            monitor_name = f"koma.{device['name']}.monitor.{mode}"
             pactl(
                 "load-module", "module-loopback",
                 f"source={device['name']}",
@@ -105,11 +117,42 @@ def act(action, kind, name, value=None):
                 "latency_msec=1",
                 f"source_output_properties=media.name={monitor_name}",
                 f"sink_input_properties=media.name={monitor_name}",
+                "channels=2",
+                "channel_map=front-left,front-right",
             )
 
         elif not enable and existing:
             for monitor in existing:
-                pactl("unload-module", str(monitor["pulse.module.id"]))
+                pactl("unload-module", str(monitor[0]["pulse.module.id"]))
+
+    elif action == "monitor_mode":
+        if kind != "input":
+            raise ValueError("Monitor mode can only be changed on input devices.")
+        if value not in ("mono", "stereo"):
+            raise ValueError("Mode must be 'mono' or 'stereo'.")
+        loopbacks = parse_loopback_modules()
+        existing = loopbacks.get(device["name"], [])
+        default_output = state["output"]
+        if not default_output:
+            raise RuntimeError("No default output device is available.")
+
+        for monitor, _ in existing:
+            pactl("unload-module", str(monitor["pulse.module.id"]))
+
+        monitor_name = f"koma.{device['name']}.monitor.{value}"
+        cmd = [
+            "load-module", "module-loopback",
+            f"source={device['name']}",
+            f"sink={default_output['name']}",
+            "latency_msec=1",
+            f"source_output_properties=media.name={monitor_name}",
+            f"sink_input_properties=media.name={monitor_name}",
+        ]
+        if value == "mono":
+            cmd.extend(["channels=1", "channel_map=mono"])
+        else:
+            cmd.extend(["channels=2", "channel_map=front-left,front-right"])
+        pactl(*cmd)
 
     elif action == "select":
         previous = state[kind]
@@ -144,7 +187,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
-    for action in ("select", "volume", "mute", "monitor"):
+    for action in ("select", "volume", "mute", "monitor", "monitor_mode"):
         p = sub.add_parser(action)
         p.add_argument("kind", choices=("output", "input"))
         p.add_argument("device")
@@ -152,6 +195,8 @@ def main():
             p.add_argument("value", type=int)
         elif action in ("mute", "monitor"):
             p.add_argument("value", choices=("0", "1", "toggle"), default="toggle", nargs="?")
+        elif action == "monitor_mode":
+            p.add_argument("value", choices=("mono", "stereo"))
     args = parser.parse_args()
     try:
         result = status() if args.action == "status" else act(args.action, args.kind, args.device, getattr(args, "value", None))
