@@ -67,17 +67,33 @@ ColumnLayout {
     }
     Repeater {
         model: root.devices
-        PC3.ItemDelegate {
-            id: deviceButton
+        RowLayout {
             required property var modelData
             Layout.fillWidth: true
-            enabled: !root.busy
-            highlighted: modelData.default
-            text: modelData.description
-            icon.name: root.kind === "input" ? "audio-input-microphone" : "audio-speakers"
-            Accessible.name: text + (modelData.default ? ", selected" : "")
-            onClicked: root.action("select", root.kind, modelData.name, undefined)
-            PC3.ToolTip { text: deviceButton.text }
+            spacing: Kirigami.Units.smallSpacing
+
+            PC3.ItemDelegate {
+                id: deviceButton
+                Layout.fillWidth: true
+                enabled: !root.busy
+                highlighted: modelData.default
+                text: modelData.description
+                icon.name: root.kind === "input" ? "audio-input-microphone" : "audio-speakers"
+                Accessible.name: text + (modelData.default ? ", selected" : "")
+                onClicked: root.action("select", root.kind, modelData.name, undefined)
+                PC3.ToolTip { text: deviceButton.text }
+            }
+
+            PC3.ToolButton {
+                visible: root.kind === "input"
+                enabled: !root.busy
+                checkable: true
+                checked: !!modelData.monitoring
+                icon.name: "audio-headphones"
+                Accessible.name: (modelData.monitoring ? "Disable" : "Enable") + " monitor for " + modelData.description
+                onClicked: root.action("monitor", "input", modelData.name, modelData.monitoring ? "0" : "1")
+                PC3.ToolTip { text: modelData.monitoring ? "Monitor: ON" : "Monitor: OFF" }
+            }
         }
     }
     PC3.Label {
