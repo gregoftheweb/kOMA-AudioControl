@@ -5,6 +5,14 @@ import json
 import subprocess
 import sys
 
+#import logging
+
+#logging.basicConfig(
+#    filename="/tmp/audio.log",
+#    level=logging.DEBUG,
+#    format="%(asctime)s [%(levelname)s] %(message)s",
+#    datefmt="%Y-%m-%d %H:%M:%S",
+#)
 
 def pactl(*args, json_output=False):
     command = ["pactl"] + (["--format=json"] if json_output else []) + list(args)
@@ -20,23 +28,51 @@ def is_monitor(device):
             or device.get("monitor_of_sink") not in (None, "", 4294967295, "4294967295"))
 
 
-def normalize(device, default_name):
+def parse_loopback_modules():
+    """Return a dict mapping source name -> list of module-loopback ids."""
+    source_outputs = pactl("list", "source-outputs", json_output=True)
+    loopbacks = {}
+
+    for stream in source_outputs:
+        props = stream.get("properties", {})
+        media_name = props.get("media.name", "")
+        target_object = props.get("target.object", "")
+    
+        if media_name.startswith("koma.") and ".monitor" in media_name:
+            mode = "mono" if media_name.endswith(".mono") else "stereo"
+            loopbacks.setdefault(target_object, []).append((props, mode))
+
+    return loopbacks
+
+
+def normalize(device, default_name, loopbacks={}):
     channels = list(device.get("volume", {}).values())
     volume = round(sum(channel.get("value", 0) for channel in channels) / max(1, len(channels)) / 65536 * 100)
     props = device.get("properties", {})
-    return {
-        "index": device["index"], "name": device["name"],
-        "description": device.get("description") or props.get("node.nick") or device["name"],
+    name = device["name"]
+    item = {
+        "index": device["index"], "name": name,
+        "description": device.get("description") or props.get("node.nick") or name,
         "volume": volume, "muted": bool(device.get("mute", False)),
-        "default": device["name"] == default_name,
+        "default": name == default_name,
         "icon": props.get("device.icon_name", "audio-card"),
     }
+    if loopbacks:
+        entries = loopbacks.get(name, [])
+        item["monitoring"] = bool(entries)
+        item["monitorMode"] = entries[0][1] if entries else "stereo"
+    return item
 
 
 def status():
     info = pactl("info", json_output=True)
+    loopbacks = parse_loopback_modules()
     outputs = [normalize(d, info.get("default_sink_name")) for d in pactl("list", "sinks", json_output=True)]
-    inputs = [normalize(d, info.get("default_source_name")) for d in pactl("list", "sources", json_output=True) if not is_monitor(d)]
+    inputs = [
+        normalize(d, info.get("default_source_name"), loopbacks=loopbacks)
+        for d in pactl("list", "sources", json_output=True)
+        if not is_monitor(d)
+    ]
     return {"outputs": outputs, "inputs": inputs,
             "output": next((d for d in outputs if d["default"]), None),
             "input": next((d for d in inputs if d["default"]), None)}
@@ -46,24 +82,88 @@ def act(action, kind, name, value=None):
     state = status()
     devices = state["outputs" if kind == "output" else "inputs"]
     device = next((d for d in devices if d["name"] == name), None)
+
     if device is None:
         raise RuntimeError("That device was disconnected. Refresh and choose another device.")
+    
     endpoint = "sink" if kind == "output" else "source"
     warnings = []
+
     if action == "volume":
         if not 0 <= value <= 100:
             raise ValueError("Volume must be between 0 and 100 percent.")
         pactl("set-" + endpoint + "-volume", str(device["index"]), str(value) + "%")
+
     elif action == "mute":
         pactl("set-" + endpoint + "-mute", str(device["index"]), value)
+
+    elif action == "monitor":
+        if kind != "input":
+            raise ValueError("Monitoring can only be toggled on input devices.")
+        loopbacks = parse_loopback_modules()
+        existing = loopbacks.get(device["name"], [])
+        enable = (not existing) if value == "toggle" else (value == "1")
+        
+        if enable and not existing:
+            default_output = state["output"]
+            if not default_output:
+                raise RuntimeError("No default output device is available.")
+            mode = "stereo"
+            monitor_name = f"koma.{device['name']}.monitor.{mode}"
+            pactl(
+                "load-module", "module-loopback",
+                f"source={device['name']}",
+                f"sink={default_output['name']}",
+                "latency_msec=1",
+                f"source_output_properties=media.name={monitor_name}",
+                f"sink_input_properties=media.name={monitor_name}",
+                "channels=2",
+                "channel_map=front-left,front-right",
+            )
+
+        elif not enable and existing:
+            for monitor in existing:
+                pactl("unload-module", str(monitor[0]["pulse.module.id"]))
+
+    elif action == "monitor_mode":
+        if kind != "input":
+            raise ValueError("Monitor mode can only be changed on input devices.")
+        if value not in ("mono", "stereo"):
+            raise ValueError("Mode must be 'mono' or 'stereo'.")
+        loopbacks = parse_loopback_modules()
+        existing = loopbacks.get(device["name"], [])
+        default_output = state["output"]
+        if not default_output:
+            raise RuntimeError("No default output device is available.")
+
+        for monitor, _ in existing:
+            pactl("unload-module", str(monitor["pulse.module.id"]))
+
+        monitor_name = f"koma.{device['name']}.monitor.{value}"
+        cmd = [
+            "load-module", "module-loopback",
+            f"source={device['name']}",
+            f"sink={default_output['name']}",
+            "latency_msec=1",
+            f"source_output_properties=media.name={monitor_name}",
+            f"sink_input_properties=media.name={monitor_name}",
+        ]
+        if value == "mono":
+            cmd.extend(["channels=1", "channel_map=mono"])
+        else:
+            cmd.extend(["channels=2", "channel_map=front-left,front-right"])
+        pactl(*cmd)
+
     elif action == "select":
         previous = state[kind]
         pactl("set-default-" + endpoint, device["name"])
+    
         # Follow the old default for running apps; leave explicitly routed apps alone.
         if previous and previous["index"] != device["index"]:
             stream_type = "sink-input" if kind == "output" else "source-output"
             try:
                 streams = pactl("list", stream_type + "s", json_output=True)
+
                 for stream in streams:
                     if str(stream.get(endpoint)) != str(previous["index"]):
                         continue
@@ -71,10 +171,13 @@ def act(action, kind, name, value=None):
                         pactl("move-" + stream_type, str(stream["index"]), str(device["index"]))
                     except RuntimeError:
                         warnings.append("An application could not be moved; restart its playback or recording.")
+
             except RuntimeError:
                 warnings.append("Default changed, but running applications could not be checked.")
+
     else:
         raise ValueError("Unknown audio action.")
+
     result = status()
     result["warning"] = " ".join(dict.fromkeys(warnings))
     return result
@@ -84,14 +187,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
-    for action in ("select", "volume", "mute"):
+    for action in ("select", "volume", "mute", "monitor", "monitor_mode"):
         p = sub.add_parser(action)
         p.add_argument("kind", choices=("output", "input"))
         p.add_argument("device")
         if action == "volume":
             p.add_argument("value", type=int)
-        elif action == "mute":
+        elif action in ("mute", "monitor"):
             p.add_argument("value", choices=("0", "1", "toggle"), default="toggle", nargs="?")
+        elif action == "monitor_mode":
+            p.add_argument("value", choices=("mono", "stereo"))
     args = parser.parse_args()
     try:
         result = status() if args.action == "status" else act(args.action, args.kind, args.device, getattr(args, "value", None))
